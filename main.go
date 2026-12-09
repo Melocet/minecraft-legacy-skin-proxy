@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	version       = "1.1.0"
+	version       = "1.2.0"
 	skinHost      = "skins.minecraft.net"
 	listenAddr    = "127.0.0.1:80"
 	tlsListenAddr = "127.0.0.1:443"
@@ -87,8 +87,8 @@ func usage() {
 
 Usage:
   legacy-skin-proxy                 interactive menu
-  legacy-skin-proxy install         install the background service for 1.3 to 1.7.5 (admin)
-  legacy-skin-proxy install --s3    also cover Beta to 1.2.5 (routes s3.amazonaws.com through this PC)
+  legacy-skin-proxy install         install the background service for Beta to 1.7.5 (admin)
+  legacy-skin-proxy install --no-s3 only 1.3 to 1.7.5, leaving s3.amazonaws.com alone
   legacy-skin-proxy uninstall       remove everything (admin)
   legacy-skin-proxy status          show what is installed
   legacy-skin-proxy test [name]     check that a skin comes through

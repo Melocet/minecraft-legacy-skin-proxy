@@ -108,7 +108,7 @@ func (service) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<- s
 
 func platformCommand(cmd string, args []string) bool {
 	pause := slices.Contains(args, "--pause")
-	s3 := slices.Contains(args, "--s3")
+	s3 := !slices.Contains(args, "--no-s3")
 	defer func() {
 		if pause {
 			fmt.Print("\nPress Enter to close...")
@@ -118,8 +118,8 @@ func platformCommand(cmd string, args []string) bool {
 	switch cmd {
 	case "install":
 		params := "install"
-		if s3 {
-			params += " --s3"
+		if !s3 {
+			params += " --no-s3"
 		}
 		return elevated(params) && install(s3)
 	case "uninstall":
@@ -159,16 +159,10 @@ func relaunchElevated(params string) error {
 }
 
 // install sets everything up. With s3 it also covers Beta to 1.2.5 by sending
-// s3.amazonaws.com here; without it, an earlier s3 entry is removed.
+// s3.amazonaws.com here; without it (or when port 443 is taken), an earlier s3
+// entry is removed and only 1.3 to 1.7.5 is covered.
 func install(s3 bool) bool {
 	fmt.Println("Installing legacy-skin-proxy", version)
-	hosts := []string{skinHost}
-	if s3 {
-		hosts = append(hosts, s3Host)
-		fmt.Println("  Covering Beta to 1.7.5 (" + s3Host + " included)")
-	} else {
-		fmt.Println("  Covering 1.3 to 1.7.5")
-	}
 
 	m, err := mgr.Connect()
 	if err != nil {
@@ -190,10 +184,17 @@ func install(s3 bool) bool {
 	}
 	if s3 {
 		if err := portFree(tlsListenAddr); err != nil {
-			fmt.Println("  [X] Port 443 on 127.0.0.1 is used by another program:", err)
-			fmt.Println("      Close that program, or install without 1.2.5-and-older support.")
-			return false
+			fmt.Println("  [!] Port 443 on 127.0.0.1 is used by another program, so Beta to 1.2.5")
+			fmt.Println("      is left out. Close that program and install again to add it.")
+			s3 = false
 		}
+	}
+	hosts := []string{skinHost}
+	if s3 {
+		hosts = append(hosts, s3Host)
+		fmt.Println("  Covering Beta to 1.7.5")
+	} else {
+		fmt.Println("  Covering 1.3 to 1.7.5")
 	}
 
 	if err := copySelf(); err != nil {
@@ -507,11 +508,10 @@ func menu() {
 		fmt.Println()
 		printStatus()
 		fmt.Print(`
-  1) Install for 1.3 to 1.7.5
-  2) Install for Beta to 1.7.5 (also routes s3.amazonaws.com through this PC)
-  3) Uninstall
-  4) Test a skin
-  5) Exit
+  1) Install
+  2) Uninstall
+  3) Test a skin
+  4) Exit
 
 Choice: `)
 		choice, err := in.ReadString('\n')
@@ -521,24 +521,20 @@ Choice: `)
 		switch strings.TrimSpace(choice) {
 		case "1":
 			if elevated("install") {
-				install(false)
-			}
-		case "2":
-			if elevated("install --s3") {
 				install(true)
 			}
-		case "3":
+		case "2":
 			if elevated("uninstall") {
 				uninstall()
 			}
-		case "4":
+		case "3":
 			fmt.Print("Minecraft username [Notch]: ")
 			name, _ := in.ReadString('\n')
 			if name = strings.TrimSpace(name); name == "" {
 				name = "Notch"
 			}
 			runTest(name)
-		case "5", "q", "":
+		case "4", "q", "":
 			return
 		}
 		fmt.Print("\nEnter...")
