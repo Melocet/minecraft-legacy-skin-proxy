@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	version       = "1.2.0"
+	version       = "1.1.0"
 	skinHost      = "skins.minecraft.net"
 	listenAddr    = "127.0.0.1:80"
 	tlsListenAddr = "127.0.0.1:443"
