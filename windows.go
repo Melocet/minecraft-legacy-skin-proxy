@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +25,7 @@ import (
 const (
 	serviceName = "LegacySkinProxy"
 	displayName = "Legacy Minecraft Skin Proxy"
-	description = "Serves skins and capes to Minecraft 1.7.5 and older (skins.minecraft.net -> 127.0.0.1)."
+	description = "Serves skins and capes to Minecraft 1.7.5 and older (skins.minecraft.net, and optionally s3.amazonaws.com, -> 127.0.0.1)."
 	hostsMarker = "# legacy-skin-proxy"
 )
 
@@ -33,8 +34,9 @@ var (
 	installExe = filepath.Join(installDir, "legacy-skin-proxy.exe")
 	dataDir    = filepath.Join(os.Getenv("ProgramData"), "LegacySkinProxy")
 	hostsPath  = filepath.Join(os.Getenv("SystemRoot"), `System32\drivers\etc\hosts`)
-	hostsLine  = "127.0.0.1 " + skinHost + " " + hostsMarker
 )
+
+func hostsLineFor(host string) string { return "127.0.0.1 " + host + " " + hostsMarker }
 
 // platformMain runs the service when Windows starts us as one.
 func platformMain() bool {
@@ -61,13 +63,19 @@ type service struct{}
 
 func (service) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
+	// The HTTPS passthrough is needed exactly when our hosts line sends
+	// s3.amazonaws.com here; without it, HTTPS to S3 would fail on this PC.
+	tlsAddr := ""
+	if ourHosts()[s3Host] {
+		tlsAddr = tlsListenAddr
+	}
 	stop := make(chan struct{})
 	errc := make(chan error, 1)
 	go func() {
 		// Retry for a while in case something holds the port during boot.
 		var err error
 		for i := 0; i < 30; i++ {
-			if err = serve(listenAddr, stop); err == nil {
+			if err = serve(listenAddr, tlsAddr, stop); err == nil {
 				break
 			}
 			select {
@@ -99,7 +107,8 @@ func (service) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<- s
 }
 
 func platformCommand(cmd string, args []string) bool {
-	pause := len(args) > 0 && args[0] == "--pause"
+	pause := slices.Contains(args, "--pause")
+	s3 := slices.Contains(args, "--s3")
 	defer func() {
 		if pause {
 			fmt.Print("\nPress Enter to close...")
@@ -108,7 +117,11 @@ func platformCommand(cmd string, args []string) bool {
 	}()
 	switch cmd {
 	case "install":
-		return elevated(cmd) && install()
+		params := "install"
+		if s3 {
+			params += " --s3"
+		}
+		return elevated(params) && install(s3)
 	case "uninstall":
 		return elevated(cmd) && uninstall()
 	default:
@@ -118,13 +131,13 @@ func platformCommand(cmd string, args []string) bool {
 }
 
 // elevated reports whether we run as admin. If not, it starts an elevated
-// copy of this program for cmd and returns false.
-func elevated(cmd string) bool {
+// copy of this program with params and returns false.
+func elevated(params string) bool {
 	if windows.GetCurrentProcessToken().IsElevated() {
 		return true
 	}
 	fmt.Println("Administrator rights are needed, asking Windows...")
-	if err := relaunchElevated(cmd + " --pause"); err != nil {
+	if err := relaunchElevated(params + " --pause"); err != nil {
 		fmt.Println("  [X] Could not get administrator rights:", err)
 		fmt.Println("      Right-click the exe and choose Run as administrator.")
 	} else {
@@ -145,8 +158,17 @@ func relaunchElevated(params string) error {
 	return windows.ShellExecute(0, verb, file, p, nil, windows.SW_SHOWNORMAL)
 }
 
-func install() bool {
+// install sets everything up. With s3 it also covers Beta to 1.2.5 by sending
+// s3.amazonaws.com here; without it, an earlier s3 entry is removed.
+func install(s3 bool) bool {
 	fmt.Println("Installing legacy-skin-proxy", version)
+	hosts := []string{skinHost}
+	if s3 {
+		hosts = append(hosts, s3Host)
+		fmt.Println("  Covering Beta to 1.7.5 (" + s3Host + " included)")
+	} else {
+		fmt.Println("  Covering 1.3 to 1.7.5")
+	}
 
 	m, err := mgr.Connect()
 	if err != nil {
@@ -155,16 +177,23 @@ func install() bool {
 	}
 	defer m.Disconnect()
 
-	// Stop an older copy first, so its exe can be replaced and port 80 is free.
+	// Stop an older copy first, so its exe can be replaced and the ports are free.
 	if s, err := m.OpenService(serviceName); err == nil {
 		stopService(s)
 		s.Close()
 	}
 
-	if err := portFree(); err != nil {
+	if err := portFree(listenAddr); err != nil {
 		fmt.Println("  [X] Port 80 on 127.0.0.1 is used by another program:", err)
 		fmt.Println("      Close that program (IIS, XAMPP, Skype...) and try again.")
 		return false
+	}
+	if s3 {
+		if err := portFree(tlsListenAddr); err != nil {
+			fmt.Println("  [X] Port 443 on 127.0.0.1 is used by another program:", err)
+			fmt.Println("      Close that program, or install without 1.2.5-and-older support.")
+			return false
+		}
 	}
 
 	if err := copySelf(); err != nil {
@@ -173,13 +202,17 @@ func install() bool {
 	}
 	fmt.Println("  [OK] Program copied to", installExe)
 
-	if err := addHostsEntry(); err != nil {
+	if err := setHostsEntries(hosts); err != nil {
 		fmt.Println("  [X] Cannot edit the hosts file:", err)
-		fmt.Println("      Your antivirus may block it. Allow it, or add this line by hand:")
-		fmt.Println("      " + hostsLine)
+		fmt.Println("      Your antivirus may block it. Allow it, or add these lines by hand:")
+		for _, h := range hosts {
+			fmt.Println("      " + hostsLineFor(h))
+		}
 		return false
 	}
-	fmt.Println("  [OK] hosts:", hostsLine)
+	for _, h := range hosts {
+		fmt.Println("  [OK] hosts:", hostsLineFor(h))
+	}
 	exec.Command("ipconfig", "/flushdns").Run()
 
 	s, err := m.OpenService(serviceName)
@@ -212,7 +245,7 @@ func install() bool {
 	}
 	fmt.Println("  [OK] Service", serviceName, "started, it starts with Windows from now on")
 
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(time.Second)
 	fmt.Println("\nTest:")
 	runTest("Notch")
 	fmt.Println("\nDone. Restart Minecraft if it is open.")
@@ -239,11 +272,11 @@ func uninstall() bool {
 		m.Disconnect()
 	}
 
-	if removed, err := removeHostsEntry(); err != nil {
+	if removed, err := removeHostsEntries(); err != nil {
 		fmt.Println("  [X] Cannot edit the hosts file:", err)
 		ok = false
 	} else if removed {
-		fmt.Println("  [OK] hosts entry removed")
+		fmt.Println("  [OK] hosts entries removed")
 		exec.Command("ipconfig", "/flushdns").Run()
 	}
 
@@ -278,8 +311,8 @@ func stopService(s *mgr.Service) {
 	}
 }
 
-func portFree() error {
-	ln, err := net.Listen("tcp", listenAddr)
+func portFree(addr string) error {
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
@@ -340,21 +373,38 @@ func writeHosts(lines []string, nl string) error {
 	return os.WriteFile(hostsPath, []byte(strings.Join(lines, nl)+nl), 0o644)
 }
 
-// mapsSkinHost reports whether a hosts line maps skins.minecraft.net.
-func mapsSkinHost(line string) bool {
+// mappedHost returns which of hosts a hosts-file line maps, or "".
+func mappedHost(line string, hosts []string) string {
 	if i := strings.Index(line, "#"); i >= 0 {
 		line = line[:i]
 	}
 	f := strings.Fields(line)
-	for _, h := range f[min(1, len(f)):] {
-		if strings.EqualFold(h, skinHost) {
-			return true
+	for _, name := range f[min(1, len(f)):] {
+		for _, h := range hosts {
+			if strings.EqualFold(name, h) {
+				return h
+			}
 		}
 	}
-	return false
+	return ""
 }
 
-func addHostsEntry() error {
+// ourHosts returns the hosts that our own hosts lines send to this PC.
+func ourHosts() map[string]bool {
+	got := map[string]bool{}
+	lines, _, _ := hostsLines()
+	for _, l := range lines {
+		if strings.Contains(l, hostsMarker) {
+			if h := mappedHost(l, []string{skinHost, s3Host}); h != "" {
+				got[h] = true
+			}
+		}
+	}
+	return got
+}
+
+// setHostsEntries makes our lines in the hosts file exactly one per host.
+func setHostsEntries(hosts []string) error {
 	lines, nl, err := hostsLines()
 	if err != nil {
 		return err
@@ -364,15 +414,18 @@ func addHostsEntry() error {
 		if strings.Contains(l, hostsMarker) {
 			continue // ours, rewritten below
 		}
-		if mapsSkinHost(l) {
-			return fmt.Errorf("the hosts file already maps %s: %q", skinHost, l)
+		if h := mappedHost(l, hosts); h != "" {
+			return fmt.Errorf("the hosts file already maps %s: %q", h, l)
 		}
 		kept = append(kept, l)
 	}
-	return writeHosts(append(kept, hostsLine), nl)
+	for _, h := range hosts {
+		kept = append(kept, hostsLineFor(h))
+	}
+	return writeHosts(kept, nl)
 }
 
-func removeHostsEntry() (bool, error) {
+func removeHostsEntries() (bool, error) {
 	lines, nl, err := hostsLines()
 	if err != nil {
 		return false, err
@@ -393,12 +446,17 @@ func printStatus() {
 	fmt.Println("legacy-skin-proxy", version)
 	fmt.Println("  Service:    ", serviceState())
 
+	ours := ourHosts()
 	hosts := "missing"
+	switch {
+	case ours[skinHost] && ours[s3Host]:
+		hosts = "OK, Beta to 1.7.5"
+	case ours[skinHost]:
+		hosts = "OK, 1.3 to 1.7.5"
+	}
 	if lines, _, err := hostsLines(); err == nil {
 		for _, l := range lines {
-			if strings.Contains(l, hostsMarker) {
-				hosts = "OK"
-			} else if mapsSkinHost(l) {
+			if !strings.Contains(l, hostsMarker) && mappedHost(l, []string{skinHost}) != "" {
 				hosts = "another program maps " + skinHost + ": " + l
 			}
 		}
@@ -449,10 +507,11 @@ func menu() {
 		fmt.Println()
 		printStatus()
 		fmt.Print(`
-  1) Install
-  2) Uninstall
-  3) Test a skin
-  4) Exit
+  1) Install for 1.3 to 1.7.5
+  2) Install for Beta to 1.7.5 (also routes s3.amazonaws.com through this PC)
+  3) Uninstall
+  4) Test a skin
+  5) Exit
 
 Choice: `)
 		choice, err := in.ReadString('\n')
@@ -462,20 +521,24 @@ Choice: `)
 		switch strings.TrimSpace(choice) {
 		case "1":
 			if elevated("install") {
-				install()
+				install(false)
 			}
 		case "2":
+			if elevated("install --s3") {
+				install(true)
+			}
+		case "3":
 			if elevated("uninstall") {
 				uninstall()
 			}
-		case "3":
+		case "4":
 			fmt.Print("Minecraft username [Notch]: ")
 			name, _ := in.ReadString('\n')
 			if name = strings.TrimSpace(name); name == "" {
 				name = "Notch"
 			}
 			runTest(name)
-		case "4", "q", "":
+		case "5", "q", "":
 			return
 		}
 		fmt.Print("\nEnter...")

@@ -48,12 +48,19 @@ func newProxy() *proxy {
 	return &proxy{cache: map[string]cached{}, pending: map[string]*sync.WaitGroup{}}
 }
 
-// ServeHTTP answers the URLs that old clients use:
+// ServeHTTP answers the URLs that old clients use, on skins.minecraft.net
+// (1.3 to 1.7.5) and s3.amazonaws.com (1.2.5 and older):
 //
 //	/MinecraftSkins/<name>.png
 //	/MinecraftCloaks/<name>.png
+//
+// Anything else for s3.amazonaws.com goes on to the real S3.
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	kind, name, ok := parsePath(r.URL.Path)
+	if !ok && isS3Host(r.Host) {
+		s3Passthrough.ServeHTTP(w, r)
+		return
+	}
 	if !ok {
 		if r.URL.Path == "/" {
 			fmt.Fprintf(w, "legacy-skin-proxy %s is running\n", version)
@@ -268,11 +275,24 @@ func encode(img image.Image) []byte {
 	return buf.Bytes()
 }
 
-// serve listens on addr until stop is closed.
-func serve(addr string, stop <-chan struct{}) error {
+// serve listens on addr until stop is closed. With tlsAddr set it also passes
+// HTTPS for s3.amazonaws.com through on that address.
+func serve(addr, tlsAddr string, stop <-chan struct{}) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	if tlsAddr != "" {
+		tl, err := net.Listen("tcp", tlsAddr)
+		if err != nil {
+			ln.Close()
+			return fmt.Errorf("HTTPS passthrough: %w", err)
+		}
+		go func() {
+			if err := serveTLSPassthrough(tl, stop); err != nil {
+				log.Printf("HTTPS passthrough stopped: %v", err)
+			}
+		}()
 	}
 	srv := &http.Server{
 		Handler:           newProxy(),

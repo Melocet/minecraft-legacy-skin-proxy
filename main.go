@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	version    = "1.0.0"
-	skinHost   = "skins.minecraft.net"
-	listenAddr = "127.0.0.1:80"
+	version       = "1.1.0"
+	skinHost      = "skins.minecraft.net"
+	listenAddr    = "127.0.0.1:80"
+	tlsListenAddr = "127.0.0.1:443"
 )
 
 func main() {
@@ -41,7 +42,12 @@ func main() {
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
 		addr := fs.String("addr", listenAddr, "address to listen on")
+		s3 := fs.Bool("s3", false, "also pass HTTPS for "+s3Host+" through (needed when it is in the hosts file)")
+		tlsAddr := fs.String("tls-addr", tlsListenAddr, "address for the HTTPS passthrough, with -s3")
 		fs.Parse(args)
+		if !*s3 {
+			*tlsAddr = ""
+		}
 		stop := make(chan struct{})
 		go func() {
 			c := make(chan os.Signal, 1)
@@ -49,7 +55,7 @@ func main() {
 			<-c
 			close(stop)
 		}()
-		if err := serve(*addr, stop); err != nil {
+		if err := serve(*addr, *tlsAddr, stop); err != nil {
 			log.Fatal(err)
 		}
 	case "test":
@@ -81,30 +87,55 @@ func usage() {
 
 Usage:
   legacy-skin-proxy                 interactive menu
-  legacy-skin-proxy install         install the background service (admin)
+  legacy-skin-proxy install         install the background service for 1.3 to 1.7.5 (admin)
+  legacy-skin-proxy install --s3    also cover Beta to 1.2.5 (routes s3.amazonaws.com through this PC)
   legacy-skin-proxy uninstall       remove everything (admin)
   legacy-skin-proxy status          show what is installed
   legacy-skin-proxy test [name]     check that a skin comes through
-  legacy-skin-proxy run [-addr a]   run in this window instead of as a service
+  legacy-skin-proxy run [-s3]       run in this window instead of as a service
 `)
 }
 
-// runTest asks for a skin the same way an old client does, through the
-// hosts file, and reports what came back.
+// runTest asks for a skin the same way old clients do, through the hosts
+// file, and reports what came back. It checks s3.amazonaws.com too when the
+// hosts file sends it here.
 func runTest(name string) bool {
-	ips, err := net.LookupHost(skinHost)
+	ok := testHost(skinHost, name)
+	if ips, err := net.LookupHost(s3Host); err == nil && len(ips) > 0 && ips[0] == "127.0.0.1" {
+		ok = testHost(s3Host, name) && ok
+		ok = testS3Passthrough() && ok
+	}
+	return ok
+}
+
+// testS3Passthrough checks that other HTTPS traffic for s3.amazonaws.com still
+// reaches Amazon with a valid certificate.
+func testS3Passthrough() bool {
+	c := &http.Client{Timeout: 20 * time.Second}
+	resp, err := c.Get("https://" + s3Host + "/")
+	if err != nil {
+		fmt.Printf("  [X] HTTPS to %s does not get through: %v\n", s3Host, err)
+		return false
+	}
+	resp.Body.Close()
+	fmt.Printf("  [OK] Other HTTPS traffic for %s still reaches Amazon (HTTP %d, valid certificate)\n", s3Host, resp.StatusCode)
+	return true
+}
+
+func testHost(host, name string) bool {
+	ips, err := net.LookupHost(host)
 	if err != nil || len(ips) == 0 {
-		fmt.Printf("  [X] %s does not resolve. The hosts entry is missing.\n", skinHost)
+		fmt.Printf("  [X] %s does not resolve. The hosts entry is missing.\n", host)
 		return false
 	}
 	if ips[0] != "127.0.0.1" {
-		fmt.Printf("  [X] %s points to %s, not to this PC.\n", skinHost, ips[0])
+		fmt.Printf("  [X] %s points to %s, not to this PC.\n", host, ips[0])
 		return false
 	}
-	fmt.Printf("  [OK] %s -> 127.0.0.1\n", skinHost)
+	fmt.Printf("  [OK] %s -> 127.0.0.1\n", host)
 
 	c := &http.Client{Timeout: 20 * time.Second}
-	resp, err := c.Get("http://" + skinHost + "/MinecraftSkins/" + name + ".png")
+	resp, err := c.Get("http://" + host + "/MinecraftSkins/" + name + ".png")
 	if err != nil {
 		fmt.Printf("  [X] The service does not answer: %v\n", err)
 		return false
